@@ -1572,6 +1572,24 @@ pub struct ProbeState {
     /// When the worker was spawned, so a probe that never answers can be
     /// abandoned instead of keeping the timer alive for the life of the app.
     started: std::time::Instant,
+    /// A HUMAN asked for this scan (File ▸ Open disc), as opposed to the
+    /// launch probe running on its own initiative.
+    ///
+    /// The two share a worker but not their manners, and every difference is
+    /// about who asked. [`App::poll_probe`] reads this for three decisions,
+    /// and getting any of them wrong turns a requested open into a click that
+    /// does nothing:
+    ///
+    /// - **Grace.** An unprompted probe is abandoned at [`PROBE_GRACE`]. A
+    ///   requested one is not: the synchronous open it replaces waited exactly
+    ///   as long as the drive took, and a slow disc that eventually mounts
+    ///   must still mount.
+    /// - **Deference.** A probe result is dropped if the user has since opened
+    ///   something else, because it would replace the tree under them. A
+    ///   requested result IS what the user opened, so it always lands.
+    /// - **Voice.** A probe fails silently; a requested open reports, via the
+    ///   `quiet` flag [`App::apply_scan`] already takes.
+    requested: bool,
 }
 
 /// How long the launch probe is given before the UI stops waiting for it.
@@ -1878,7 +1896,30 @@ impl App {
     }
 
     /// Open a source: scan it, rebuild the tree, report honestly on failure.
+    ///
+    /// A `disc://` source is scanned OFF THE UI THREAD; everything else stays
+    /// synchronous. The split is the latency, not the ceremony: a drive scan
+    /// is a spin-up, a SCSI enumeration and an AACS key resolution, none of
+    /// which have an upper bound the program controls, and on the message-pump
+    /// thread that is a window which cannot repaint and which Windows is
+    /// entitled to grey out as *Not Responding*. A file or ISO is local reads
+    /// — bounded, fast, and not worth the round trip through the tick.
+    ///
+    /// This is the SAME handoff [`App::open_probe`] already uses, so both
+    /// shells needed no change: they implement `StartTicking` for a running
+    /// rip, and [`App::tick`] applies the result either way. What differs is
+    /// only what happens to that result — see `ProbeState::requested`.
+    ///
+    /// Historical note, because the asymmetry looked deliberate: the probe was
+    /// moved off the UI thread and `open` was left synchronous on the reasoning
+    /// that it "is a direct answer to something the user just clicked." That
+    /// holds for the *scan*, but not for the *window* — the answer to a click
+    /// is a responsive window that says what it is doing, and blocking the
+    /// pump guarantees neither.
     pub fn open(&mut self, path: &str) -> Vec<Effect> {
+        if crate::engine::is_disc_source(path) {
+            return self.spawn_scan(path, true);
+        }
         self.open_inner(path, false)
     }
 
@@ -1887,13 +1928,11 @@ impl App {
     /// appear, and an empty tray should look exactly like the app did before
     /// the probe existed.
     ///
-    /// OFF THE UI THREAD, unlike [`App::open`]. The work behind it is a drive
-    /// enumeration, a SCSI scan and an AACS key resolution; on the UI thread
-    /// that froze the window at every launch for as long as the drive took to
-    /// answer — seconds on a spun-down drive, and the whole timeout on a drive
-    /// that never does. `open` is a direct answer to something the user just
-    /// clicked and keeps its synchronous shape; the probe is not, and had no
-    /// business blocking the first paint.
+    /// OFF THE UI THREAD, like [`App::open`] on a disc. The work behind it is a
+    /// drive enumeration, a SCSI scan and an AACS key resolution; on the UI
+    /// thread that froze the window at every launch for as long as the drive
+    /// took to answer — seconds on a spun-down drive, and the whole timeout on
+    /// a drive that never does.
     ///
     /// Returns immediately with `StartTicking`, the seam BOTH shells already
     /// implement for a running job, so this change lands entirely in the
@@ -1901,24 +1940,48 @@ impl App {
     /// `windows.rs` compiles on no machine available here.
     /// [`App::tick`] applies the result.
     pub fn open_probe(&mut self, path: &str) -> Vec<Effect> {
-        // A second probe cannot help and could clobber the first one's result.
-        if self.probe.is_some() {
-            return vec![Effect::Redraw];
+        self.spawn_scan(path, false)
+    }
+
+    /// Hand a scan to a worker thread and ask for the tick that will collect
+    /// it. The ONE spawn site, shared by the launch probe and a requested
+    /// disc open — two copies would be two answers to what "scanning" means,
+    /// and they would drift exactly as the synchronous `open` drifted from the
+    /// probe.
+    ///
+    /// `requested` records who asked; see `ProbeState::requested` for what it
+    /// decides. Returns `Redraw` alone if the scan could not be started, which
+    /// leaves the caller's state untouched.
+    fn spawn_scan(&mut self, path: &str, requested: bool) -> Vec<Effect> {
+        // One scan at a time. A second cannot help and could clobber the
+        // first one's result — but a request OUTRANKS a probe nobody asked
+        // for, so it replaces one rather than being dropped by it. Dropping
+        // the `Arc` leaves the probe's worker finishing into a state nobody
+        // reads, which is what `PROBE_GRACE` already does to it.
+        match &self.probe {
+            Some(p) if p.requested || !requested => return vec![Effect::Redraw],
+            _ => {}
         }
         let state = Arc::new(ProbeState {
             path: path.to_string(),
             result: Mutex::new(None),
             done: AtomicBool::new(false),
             started: std::time::Instant::now(),
+            requested,
         });
         // Everything the scan needs is copied out HERE, on the UI thread. The
         // worker gets no reference to `App`.
         let keys = KeyConfig::from_settings(&self.settings);
         let verbose = self.verbose_log();
-        let path = path.to_string();
+        let scan_path = path.to_string();
         let worker = state.clone();
+        let thread_name = if requested {
+            "open-scan"
+        } else {
+            "launch-probe"
+        };
         let spawned = std::thread::Builder::new()
-            .name("launch-probe".into())
+            .name(thread_name.into())
             .spawn(move || {
                 // The enumeration the probe used to do before deciding
                 // whether to scan at all — for a drive source only, since that
@@ -1926,12 +1989,18 @@ impl App {
                 // all is not an error worth reporting (nobody asked for this),
                 // so it becomes the same quiet failure an empty tray already
                 // produces.
-                let no_drive = crate::engine::is_disc_source(&path)
+                //
+                // A REQUESTED open skips the check: `disc_source` has already
+                // enumerated drives and announced the empty case itself, and
+                // the silent `Err("")` this produces would reach a caller that
+                // reports — printing a blank line instead of a reason.
+                let no_drive = !requested
+                    && crate::engine::is_disc_source(&scan_path)
                     && crate::engine::list_optical_drives().is_empty();
                 let scanned = if no_drive {
                     Err(String::new())
                 } else {
-                    scan_source(&path, &keys, verbose)
+                    scan_source(&scan_path, &keys, verbose)
                 };
                 if let Ok(mut slot) = worker.result.lock() {
                     *slot = Some(scanned);
@@ -1939,9 +2008,15 @@ impl App {
                 worker.done.store(true, Ordering::Release);
             });
         if spawned.is_err() {
-            // Out of threads: the probe is optional, so drop it silently
-            // rather than falling back to blocking the UI thread with it.
-            return vec![Effect::Redraw];
+            // Out of threads. The probe is optional, so it is dropped
+            // silently; a requested open falls back to the synchronous scan,
+            // because a click that does nothing at all is worse than a click
+            // that makes the window wait.
+            return if requested {
+                self.open_inner(path, false)
+            } else {
+                vec![Effect::Redraw]
+            };
         }
         self.probe = Some(state);
         vec![Effect::Redraw, Effect::StartTicking]
@@ -2192,37 +2267,52 @@ impl App {
         // `Acquire`, pairing with the worker's `Release` store: seeing `true`
         // guarantees the `result` write is visible.
         if !p.done.load(Ordering::Acquire) {
-            if p.started.elapsed() >= PROBE_GRACE {
-                // Past its deadline: stop waiting. The worker thread cannot be
-                // killed — it is blocked inside the drive's own timeouts — but
-                // it holds only its own `Arc<ProbeState>`, so dropping ours
-                // lets it finish into a state nobody reads and exit. Without
-                // this, `tick` kept the 5 Hz timer alive and repainting for
-                // the life of the process over a probe nobody asked for.
-                //
-                // SILENT, like every other probe failure: the launch probe
-                // opens a drive on its own initiative, so it reports nothing
-                // when that does not work out — an alert about a drive the
-                // user never mentioned is noise, and `Ui::open` says plenty
-                // when they do ask for it.
+            // Past its deadline: stop waiting. The worker thread cannot be
+            // killed — it is blocked inside the drive's own timeouts — but
+            // it holds only its own `Arc<ProbeState>`, so dropping ours
+            // lets it finish into a state nobody reads and exit. Without
+            // this, `tick` kept the 5 Hz timer alive and repainting for
+            // the life of the process over a probe nobody asked for.
+            //
+            // SILENT, like every other probe failure: the launch probe
+            // opens a drive on its own initiative, so it reports nothing
+            // when that does not work out — an alert about a drive the
+            // user never mentioned is noise, and `Ui::open` says plenty
+            // when they do ask for it.
+            //
+            // NOT applied to a requested open. The grace exists because
+            // nobody asked for the probe; somebody did ask for this, and the
+            // synchronous scan it replaces had no deadline at all. Abandoning
+            // it at 30 s would turn "slow disc" into "click did nothing" —
+            // and, unlike the probe, the window is responsive while it waits.
+            if !p.requested && p.started.elapsed() >= PROBE_GRACE {
                 self.probe = None;
             }
             return Vec::new();
         }
         self.probe = None;
-        let Some(scanned) = p.result.lock().ok().and_then(|mut r| r.take()) else {
-            // The worker set `done` without leaving a result, which means it
-            // panicked or the mutex was poisoned. The probe is optional; drop
-            // it, and above all do not announce anything.
+        // Poison-RECOVERING, like `tick`'s log drain and verdict: a worker
+        // that panicked is exactly when the result matters most, and
+        // `lock().ok()` discarded it.
+        let Some(scanned) = p.result.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            // `done` was set with no result behind it, which means the worker
+            // panicked before it could write one. Nothing to report and no
+            // localised way to say so; the scan simply did not happen.
             return Vec::new();
         };
         // The user did not wait for us. Anything they opened, or a rip they
         // started, outranks a probe nobody asked for — applying the result now
         // would replace the tree under them.
-        if !self.source.is_empty() || self.run.is_some() {
+        //
+        // A requested open is exempt: it IS the thing the user opened, and
+        // `self.source` is routinely non-empty when it lands (they are
+        // replacing whatever was open before). Deferring here was the whole
+        // reason a naive "just call open_probe" would have produced a click
+        // that silently did nothing.
+        if !p.requested && (!self.source.is_empty() || self.run.is_some()) {
             return Vec::new();
         }
-        self.apply_scan(&p.path.clone(), scanned, true)
+        self.apply_scan(&p.path.clone(), scanned, !p.requested)
     }
 
     /// Poll a running job. Called on the shell's timer; returns the effects to
@@ -2825,6 +2915,7 @@ mod tests {
             result: Mutex::new(None),
             done: AtomicBool::new(false),
             started: std::time::Instant::now(),
+            requested: false,
         }));
         let fx = app.tick();
         assert!(
@@ -2855,6 +2946,7 @@ mod tests {
             result: Mutex::new(None),
             done: AtomicBool::new(false),
             started: std::time::Instant::now() - (PROBE_GRACE + std::time::Duration::from_secs(1)),
+            requested: false,
         }));
         let fx = app.tick();
         assert!(
@@ -2881,6 +2973,7 @@ mod tests {
             result: Mutex::new(None),
             done: AtomicBool::new(false),
             started: std::time::Instant::now(),
+            requested: false,
         }));
         let fx = app.tick();
         assert!(app.probe.is_some(), "a live probe was thrown away");
@@ -2896,6 +2989,7 @@ mod tests {
             result: Mutex::new(Some(Ok(probe_scan()))),
             done: AtomicBool::new(true),
             started: std::time::Instant::now(),
+            requested: false,
         }));
         let fx = app.tick();
         assert!(app.probe.is_none(), "a collected probe must clear its slot");
@@ -2917,6 +3011,7 @@ mod tests {
             result: Mutex::new(Some(Ok(probe_scan()))),
             done: AtomicBool::new(true),
             started: std::time::Instant::now(),
+            requested: false,
         }));
         app.tick();
         assert_eq!(
@@ -2941,10 +3036,183 @@ mod tests {
             result: Mutex::new(None),
             done: AtomicBool::new(true),
             started: std::time::Instant::now(),
+            requested: false,
         }));
         app.tick();
         assert!(app.probe.is_none());
         assert_eq!(app.log.len(), before, "a dead probe must say nothing");
+    }
+
+    // ── A requested disc open is off the UI thread too ─────────────────────
+    //
+    // The launch probe was moved onto a worker thread and `App::open` was
+    // left synchronous, on the reasoning that a click deserves a direct
+    // answer. The scan is the same scan either way, so File ▸ Open disc froze
+    // the window for as long as the drive took — the exact symptom the probe
+    // was fixed for. It now shares the probe's handoff; what differs is only
+    // what `poll_probe` does with the result, and each of the three
+    // differences below is a way the naive "just call open_probe" silently
+    // does nothing.
+
+    /// The whole point: a requested disc open must hand off and RETURN.
+    #[test]
+    fn a_requested_disc_open_hands_off_instead_of_blocking_the_ui_thread() {
+        let mut app = App::new();
+        let fx = app.open(PROBE_SOURCE);
+        assert!(
+            fx.contains(&Effect::StartTicking),
+            "a requested open must ask for the tick that collects it, got {fx:?}"
+        );
+        assert!(
+            app.probe.is_some(),
+            "the scan must be outstanding when open returns — if it is already \
+             collected, the drive was scanned on the UI thread and the window \
+             was frozen for the duration"
+        );
+        assert!(
+            app.probe.as_ref().is_some_and(|p| p.requested),
+            "it must be marked as requested, or poll_probe will treat a click \
+             like an unprompted probe"
+        );
+        drain_probe(&mut app);
+    }
+
+    /// A file or ISO is bounded local I/O and stays synchronous. Making
+    /// everything asynchronous would push the dev harness, the screenshot
+    /// tooling and every `drive_open` caller through a tick they do not run.
+    #[test]
+    fn a_non_disc_open_stays_synchronous() {
+        let mut app = App::new();
+        app.open("iso:///nonexistent/definitely-not-here.iso");
+        assert!(
+            app.probe.is_none(),
+            "a file open must not go through the worker; it completed inline \
+             before this line"
+        );
+    }
+
+    /// TRAP 1 — deference. A probe result is dropped when the user has
+    /// already opened something, so it cannot replace the tree under them.
+    /// A requested open IS what the user opened, and `source` is routinely
+    /// non-empty when it lands (they are replacing whatever was open before).
+    /// Applying the probe's rule here makes the click do nothing.
+    #[test]
+    fn a_requested_result_lands_even_though_a_source_is_already_open() {
+        let mut app = App::new();
+        app.source = "iso:///the/previous/one.iso".to_string();
+        app.page = Page::Titles;
+        app.probe = Some(Arc::new(ProbeState {
+            path: PROBE_SOURCE.to_string(),
+            result: Mutex::new(Some(Ok(probe_scan()))),
+            done: AtomicBool::new(true),
+            started: std::time::Instant::now(),
+            requested: true,
+        }));
+        app.tick();
+        assert_eq!(
+            app.source, PROBE_SOURCE,
+            "the disc the user asked for never replaced the previous source"
+        );
+        assert_eq!(
+            app.tree.title_count(),
+            1,
+            "the requested scan's tree was discarded"
+        );
+    }
+
+    /// TRAP 2 — grace. An unprompted probe is abandoned at `PROBE_GRACE`;
+    /// a requested one must not be. The synchronous scan it replaces had no
+    /// deadline, so cutting it at 30 s would turn "slow disc" into "click did
+    /// nothing" — and the window is responsive while it waits.
+    #[test]
+    fn a_requested_open_is_not_abandoned_at_the_probe_deadline() {
+        let mut app = App::new();
+        app.probe = Some(Arc::new(ProbeState {
+            path: PROBE_SOURCE.to_string(),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
+            started: std::time::Instant::now() - (PROBE_GRACE + std::time::Duration::from_secs(1)),
+            requested: true,
+        }));
+        let fx = app.tick();
+        assert!(
+            app.probe.is_some(),
+            "a scan the user asked for was thrown away on the probe's deadline"
+        );
+        assert!(
+            !fx.contains(&Effect::StopTicking),
+            "and the tick that would collect it was stopped: {fx:?}"
+        );
+    }
+
+    /// TRAP 3 — voice. A probe fails silently because nobody asked. A
+    /// requested open must report, exactly as the synchronous one did.
+    #[test]
+    fn a_requested_open_reports_its_failure() {
+        let mut app = App::new();
+        let before = app.log.len();
+        app.probe = Some(Arc::new(ProbeState {
+            path: PROBE_SOURCE.to_string(),
+            result: Mutex::new(Some(Err("the drive said no".to_string()))),
+            done: AtomicBool::new(true),
+            started: std::time::Instant::now(),
+            requested: true,
+        }));
+        app.tick();
+        assert!(
+            app.log.len() > before,
+            "a human who asked must be told the disc could not be opened"
+        );
+        assert!(
+            app.log[before..]
+                .iter()
+                .any(|l| l.text.contains("the drive said no")),
+            "and told the actual reason, got: {:?}",
+            &app.log[before..]
+        );
+    }
+
+    /// A request OUTRANKS an in-flight probe: the probe is speculative and
+    /// the click is not. Without this, clicking Open disc during the launch
+    /// probe's 30-second grace is a click that does nothing.
+    #[test]
+    fn a_request_replaces_an_in_flight_probe() {
+        let mut app = App::new();
+        app.probe = Some(Arc::new(ProbeState {
+            path: PROBE_SOURCE.to_string(),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            requested: false,
+        }));
+        app.open(PROBE_SOURCE);
+        assert!(
+            app.probe.as_ref().is_some_and(|p| p.requested),
+            "the user's click was dropped in favour of a probe nobody asked for"
+        );
+        drain_probe(&mut app);
+    }
+
+    /// ...but a second request does not clobber the first. Two scans of the
+    /// same drive cannot both be useful, and the later result would land on a
+    /// tree built by the earlier one.
+    #[test]
+    fn a_second_request_does_not_clobber_the_first() {
+        let mut app = App::new();
+        app.probe = Some(Arc::new(ProbeState {
+            path: PROBE_SOURCE.to_string(),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            requested: true,
+        }));
+        let first = Arc::as_ptr(app.probe.as_ref().unwrap());
+        app.open(PROBE_SOURCE);
+        assert_eq!(
+            Arc::as_ptr(app.probe.as_ref().unwrap()),
+            first,
+            "a second click restarted a scan that was already running"
+        );
     }
 
     /// A minimal scan result: one title, one row, enough for the tree to
